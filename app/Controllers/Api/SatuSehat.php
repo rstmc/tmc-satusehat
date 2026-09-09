@@ -1735,6 +1735,23 @@ class SatuSehat extends BaseController
     }
 
     /**
+     * Tulis baris log ke file per tanggal: writable/logs/satusehat-push-YYYY-MM-DD.log
+     */
+    private function logPushByDate(string $date, string $message): void
+    {
+        $logDir = WRITEPATH . 'logs/';
+        if (!is_dir($logDir)) {
+            mkdir($logDir, 0777, true);
+        }
+
+        $logFile = $logDir . 'satusehat-push-' . $date . '.log';
+        $timestamp = date('Y-m-d H:i:s');
+        $formatted = "[{$timestamp}] {$message}" . PHP_EOL;
+
+        file_put_contents($logFile, $formatted, FILE_APPEND | LOCK_EX);
+    }
+
+    /**
      * Push bundle untuk semua pasien pada tanggal tertentu.
      * GET /api/satusehat/push-date/{date}   → date format: Y-m-d
      */
@@ -1750,27 +1767,61 @@ class SatuSehat extends BaseController
             ]);
         }
 
+        $this->logPushByDate($date, "================================================================================");
+        $this->logPushByDate($date, "START PUSH SATUSEHAT - Target Date: {$date} | Execution at: " . date('Y-m-d H:i:s'));
+
+        $startTime = microtime(true);
         $model = new Register();
         $data = $model->getEncounterData($date);
 
         if (empty($data)) {
+            $this->logPushByDate($date, "INFO: Tidak ada data pasien untuk tanggal {$date}.");
+            $this->logPushByDate($date, "================================================================================");
+
             return $this->response->setJSON([
                 'status' => true,
                 'date' => $date,
                 'processed' => 0,
                 'message' => 'Tidak ada data pasien untuk tanggal ini.',
+                'log_file' => 'satusehat-push-' . $date . '.log',
                 'data' => []
             ]);
         }
 
+        $total = count($data);
+        $this->logPushByDate($date, "INFO: Ditemukan {$total} data registrasi/pasien untuk diproses.");
+
         $results = [];
+        $index = 0;
         foreach ($data as $row) {
-            $results[] = $this->processRegnoBundle($row);
+            $index++;
+            $regno = $row['Regno'] ?? 'UNKNOWN';
+            $medrec = $row['Medrec'] ?? '-';
+            $patientName = trim($row['Firstname'] ?? '');
+
+            $result = $this->processRegnoBundle($row);
+            $results[] = $result;
+
+            $status = $result['status'] ?? 'unknown';
+            $msg = $result['message'] ?? '';
+            $encMode = $result['encounter_mode'] ?? '';
+
+            if ($status === 'success') {
+                $detail = $encMode ? " (Encounter Mode: {$encMode})" : "";
+                $this->logPushByDate($date, "[{$index}/{$total}] SUCCESS - Regno: {$regno} | Medrec: {$medrec} | Pasien: {$patientName}{$detail}");
+            } else {
+                $this->logPushByDate($date, "[{$index}/{$total}] " . strtoupper($status) . " - Regno: {$regno} | Medrec: {$medrec} | Pasien: {$patientName} | Error: {$msg}");
+            }
+
             usleep(200000);
         }
 
         $successCount = count(array_filter($results, fn($r) => ($r['status'] ?? '') === 'success'));
         $failedCount = count($results) - $successCount;
+        $duration = round(microtime(true) - $startTime, 2);
+
+        $this->logPushByDate($date, "SUMMARY: Total Processed: {$total} | Success: {$successCount} | Failed: {$failedCount} | Duration: {$duration}s");
+        $this->logPushByDate($date, "================================================================================");
 
         return $this->response->setJSON([
             'status' => true,
@@ -1778,8 +1829,40 @@ class SatuSehat extends BaseController
             'processed' => count($results),
             'success' => $successCount,
             'failed' => $failedCount,
+            'duration' => $duration . 's',
+            'log_file' => 'satusehat-push-' . $date . '.log',
             'data' => $results
         ]);
+    }
+
+    /**
+     * Lihat isi file log push per tanggal.
+     * GET /api/satusehat/log-date/{date}
+     * GET /api/satusehat/log-date?date=Y-m-d
+     */
+    public function getPushLogByDate($date = null)
+    {
+        $date = $date ?? ($this->request->getGet('date') ?? date('Y-m-d'));
+
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) || !strtotime($date)) {
+            return $this->response->setStatusCode(400)->setJSON([
+                'status' => false,
+                'message' => 'Format tanggal tidak valid. Gunakan format Y-m-d (contoh: 2025-03-18).'
+            ]);
+        }
+
+        $logFile = WRITEPATH . 'logs/satusehat-push-' . $date . '.log';
+
+        if (!file_exists($logFile)) {
+            return $this->response->setStatusCode(404)->setJSON([
+                'status' => false,
+                'date' => $date,
+                'message' => "Log untuk tanggal {$date} tidak ditemukan (belum ada proses push untuk tanggal ini)."
+            ]);
+        }
+
+        return $this->response->setHeader('Content-Type', 'text/plain; charset=UTF-8')
+            ->setBody(file_get_contents($logFile));
     }
 
     /**
