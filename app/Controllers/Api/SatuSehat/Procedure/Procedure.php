@@ -6,6 +6,12 @@ class Procedure extends ProcedureBase
 {
     public function buildPayload($row, $encounterId)
     {
+        $kdDoc = !empty($row['KdDocSatuSehat']) ? $row['KdDocSatuSehat'] : (!empty($row['KDDOCSATUSEHAT']) ? $row['KDDOCSATUSEHAT'] : (!empty($row['KdDPJP']) ? $row['KdDPJP'] : null));
+
+        if (empty($kdDoc) || empty($row['IHSSatuSehat'])) {
+            return null;
+        }
+
         $startTime = $this->service->sanitizeFhirDateTime($row['RegDate'] ?? $row['Regdate'] ?? null, $row['RegTime'] ?? $row['Regtime'] ?? null);
         $endTime = $this->service->sanitizeFhirDateTime($row['RegDate'] ?? $row['Regdate'] ?? null, $row['RegTime'] ?? $row['Regtime'] ?? null, 900);
 
@@ -46,7 +52,7 @@ class Procedure extends ProcedureBase
             "performer" => [
                 [
                     "actor" => [
-                        "reference" => "Practitioner/" . ($row['KdDocSatuSehat'] ?? ''),
+                        "reference" => "Practitioner/" . $kdDoc,
                         "display" => $row['NmDoc'] ?? ''
                     ]
                 ]

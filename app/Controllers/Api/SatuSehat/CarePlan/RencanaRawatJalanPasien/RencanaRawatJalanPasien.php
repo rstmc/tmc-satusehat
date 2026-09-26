@@ -8,6 +8,12 @@ class RencanaRawatJalanPasien extends CarePlanBase
 {
     public function buildPayload($row, $encounterId, $goalId = null)
     {
+        $kdDoc = !empty($row['KdDocSatuSehat']) ? $row['KdDocSatuSehat'] : (!empty($row['KDDOCSATUSEHAT']) ? $row['KDDOCSATUSEHAT'] : (!empty($row['KdDPJP']) ? $row['KdDPJP'] : null));
+
+        if (empty($kdDoc) || empty($row['IHSSatuSehat'])) {
+            return null;
+        }
+
         $createdDate = $this->service->sanitizeFhirDateTime($row['Regdate'] ?? null, $row['RegTime'] ?? null);
 
         $planning = trim((string) ($row['Planning'] ?? ''));
@@ -49,7 +55,7 @@ class RencanaRawatJalanPasien extends CarePlanBase
             ],
             "created" => $createdDate,
             "author" => [
-                "reference" => "Practitioner/" . ($row['KdDocSatuSehat'] ?? '')
+                "reference" => "Practitioner/" . $kdDoc
             ]
         ];
 

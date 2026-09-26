@@ -6,6 +6,13 @@ class EdukasiDiet extends CompositionBase
 {
     public function buildPayload($row, $encounterId)
     {
+        $kdDoc = !empty($row['KdDocSatuSehat']) ? $row['KdDocSatuSehat'] : (!empty($row['KDDOCSATUSEHAT']) ? $row['KDDOCSATUSEHAT'] : (!empty($row['KdDPJP']) ? $row['KdDPJP'] : null));
+
+        // Composition mewajibkan author (Practitioner) dan subject (Patient) yang valid
+        if (empty($kdDoc) || empty($row['IHSSatuSehat'])) {
+            return null;
+        }
+
         $orgId = getenv('SATUSEHAT_ORG_ID');
 
         $regDateInput = $row['RegDate'] ?? $row['Regdate'] ?? date('Y-m-d');
@@ -63,7 +70,7 @@ class EdukasiDiet extends CompositionBase
             "date" => $compositionDate,
             "author" => [
                 [
-                    "reference" => "Practitioner/" . ($row['KdDocSatuSehat'] ?? ''),
+                    "reference" => "Practitioner/" . $kdDoc,
                     "display" => $row['NmDoc'] ?? ''
                 ]
             ],
