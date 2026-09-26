@@ -72,11 +72,12 @@ $routes->group('api', ['namespace' => 'App\Controllers\Api'], function ($routes)
     });
 
     // DICOM Routes
-    $routes->get('dicom/(:any)', 'DicomController::getDicomByDate/$1');
+    $routes->get('dicomnew/(:any)', 'DicomControllerNew::getDicomByDate/$1');
+    $routes->get('dicom/(:any)', 'DicomControllerNew::getDicomByDate/$1');
     $routes->post('dicom/update', 'DicomUpdateController::updatePatientId');
     $routes->post('dicom/update-by-patient', 'DicomUpdateByPatientController::updateByPatientId');
     $routes->post('dicom/send', 'DicomSendController::sendByPatientId');
-    $routes->post('dicom/update-by-patient-new', 'DicomUpdateByPatientControllerNew::updateByPatientId');
+    $routes->post('dicom/update-by-patient-new', 'DicomUpdateByPatientControllerNewA::updateByPatientId');
 
     // Dokter Foto Routes
     $routes->post('dokterfoto/upload', 'DokterFoto::create');
