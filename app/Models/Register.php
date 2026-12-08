@@ -12,13 +12,16 @@ class Register extends Model
     protected $allowedFields = ['EcounterSatuSehat'];
 
     /**
-     * Dapatkan data encounter untuk semua pasien berdasarkan tanggal registrasi.
+     * Dapatkan data encounter untuk semua pasien berdasarkan tanggal registrasi
+     * serta pasien rawat inap yang pulang (FPulang) pada tanggal tersebut.
      */
     public function getEncounterData($date)
     {
-        $sql = $this->_encounterBaseSql("CAST(A.Regdate AS DATE) = ? AND C.KdDocSatuSehat IS NOT NULL");
+        $whereRj = "CAST(A.Regdate AS DATE) = ? AND C.KdDocSatuSehat IS NOT NULL";
+        $whereRi = "(CAST(A.Regdate AS DATE) = ? OR CAST(H.Tanggal AS DATE) = ?) AND C.KdDocSatuSehat IS NOT NULL";
+        $sql = $this->_encounterBaseSql($whereRj, $whereRi);
 
-        return $this->db->query($sql, [$date, $date])->getResultArray();
+        return $this->db->query($sql, [$date, $date, $date])->getResultArray();
     }
 
     /**
@@ -43,8 +46,9 @@ class Register extends Model
     /**
      * Base SQL yang dipakai bersama oleh getEncounterData dan getEncounterDataByRegno.
      */
-    private function _encounterBaseSql(string $where): string
+    private function _encounterBaseSql(string $whereRj, ?string $whereRi = null): string
     {
+        $whereRi = $whereRi ?? $whereRj;
         return "SELECT
                       A.Regno,
                       MAX(A.Medrec) AS Medrec,
@@ -174,7 +178,9 @@ class Register extends Model
                       ) COLLATE DATABASE_DEFAULT) AS ReaksiAlergi,
 
                       MAX(CONVERT(VARCHAR(10), SP.CreatedAt, 120)) AS TglPulang,
-                      MAX(CONVERT(VARCHAR(8), SP.CreatedAt, 108)) AS JamPulang
+                      MAX(CONVERT(VARCHAR(8), SP.CreatedAt, 108)) AS JamPulang,
+                      NULL AS KdCKeluar,
+                      NULL AS KdKkeluar
                   FROM Register A
                   INNER JOIN MasterPS B
                       ON B.MedRec COLLATE DATABASE_DEFAULT
@@ -229,7 +235,7 @@ class Register extends Model
                       WHERE Regno COLLATE DATABASE_DEFAULT = A.Regno COLLATE DATABASE_DEFAULT
                       ORDER BY id DESC
                   ) G_TRI
-                  WHERE {$where}
+                  WHERE {$whereRj}
                     AND A.tmc_no_reg IS NOT NULL
                   GROUP BY A.Regno
 
@@ -338,7 +344,9 @@ class Register extends Model
                       NULL AS RiwayatAlergiOpsi,
                       NULL AS ReaksiAlergi,
                       MAX(H.Tanggal) AS TglPulang,
-                      MAX(H.Jam) AS JamPulang
+                      MAX(H.Jam) AS JamPulang,
+                      MAX(H.KdCKeluar) AS KdCKeluar,
+                      MAX(H.KdKkeluar) AS KdKkeluar
                   FROM FPPRI A
 
                   INNER JOIN MasterPS B
@@ -380,7 +388,7 @@ class Register extends Model
                   ) CK_RANAP
                   LEFT JOIN FPulang H
                       ON H.Regno COLLATE DATABASE_DEFAULT = A.Regno COLLATE DATABASE_DEFAULT
-                  WHERE {$where}
+                  WHERE {$whereRi}
                   GROUP BY A.Regno";
     }
 
@@ -401,5 +409,49 @@ class Register extends Model
         }
 
         return $updated;
+    }
+
+    /**
+     * Cari EpisodeOfCare rawat inap sebelumnya milik pasien (by Medrec)
+     * yang sudah tercatat active di log lokal, sudah punya data pulang di FPulang,
+     * tetapi belum tercatat episode_of_care_finished.
+     */
+    public function getPendingEpisodePulangByMedrec(string $medrec, ?string $excludeRegno = null): array
+    {
+        $sql = "SELECT
+                    A.Regno,
+                    MAX(A.Medrec) AS Medrec,
+                    MAX(CAST(A.Firstname AS NVARCHAR(MAX))) AS Firstname,
+                    MAX(B.IHSSatuSehat) AS IHSSatuSehat,
+                    MAX(A.Regdate) AS Regdate,
+                    MAX(A.RegTime) AS RegTime,
+                    MAX(C.NmDoc) AS NmDoc,
+                    MAX(C.KdDocSatuSehat) AS KdDocSatuSehat,
+                    MAX(H.Tanggal) AS TglPulang,
+                    MAX(H.Jam) AS JamPulang,
+                    MAX(L.resourceID) AS ExistingEocId
+                FROM FPPRI A
+                INNER JOIN FPulang H
+                    ON H.Regno COLLATE DATABASE_DEFAULT = A.Regno COLLATE DATABASE_DEFAULT
+                INNER JOIN MasterPS B
+                    ON B.MedRec COLLATE DATABASE_DEFAULT = A.Medrec COLLATE DATABASE_DEFAULT
+                LEFT JOIN FtDokter C
+                    ON C.KdDoc COLLATE DATABASE_DEFAULT = A.KdDocRawat COLLATE DATABASE_DEFAULT
+                INNER JOIN satu_sehat_resources_id L
+                    ON L.Regno COLLATE DATABASE_DEFAULT = A.Regno COLLATE DATABASE_DEFAULT
+                    AND L.resourceType = 'EpisodeOfCare'
+                    AND L.resourceSubType = 'episode_of_care'
+                WHERE A.Medrec COLLATE DATABASE_DEFAULT = ?
+                  AND (? IS NULL OR A.Regno COLLATE DATABASE_DEFAULT <> ?)
+                  AND H.Tanggal IS NOT NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM satu_sehat_resources_id L2
+                      WHERE L2.Regno COLLATE DATABASE_DEFAULT = A.Regno COLLATE DATABASE_DEFAULT
+                        AND L2.resourceType = 'EpisodeOfCare'
+                        AND L2.resourceSubType = 'episode_of_care_finished'
+                  )
+                GROUP BY A.Regno";
+
+        return $this->db->query($sql, [$medrec, $excludeRegno, $excludeRegno])->getResultArray();
     }
 }

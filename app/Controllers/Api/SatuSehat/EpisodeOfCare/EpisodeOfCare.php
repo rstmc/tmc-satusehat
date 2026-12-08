@@ -6,7 +6,7 @@ use App\Controllers\Api\SatuSehat\EpisodeOfCare\EpisodeOfCareBase;
 
 class EpisodeOfCare extends EpisodeOfCareBase
 {
-    public function buildPayload($row, $encounterId, $keluhanUtamaId = null)
+    public function buildPayload($row, $encounterId, $keluhanUtamaId = null, $existingId = null)
     {
         // IHS SatuSehat is required for the patient reference
         if (empty($row['IHSSatuSehat'])) {
@@ -14,12 +14,56 @@ class EpisodeOfCare extends EpisodeOfCareBase
         }
 
         $orgId = getenv('SATUSEHAT_ORG_ID');
-        $episodeId = $row['EpisodeOfCareId'] ?? '';
-        
+        $episodeId = !empty($row['EpisodeOfCareId']) ? $row['EpisodeOfCareId'] : ($row['Regno'] ?? '');
+
         $startDate = $this->service->sanitizeFhirDateTime(
             $row['RegDate'] ?? $row['Regdate'] ?? null,
             $row['RegTime'] ?? $row['Regtime'] ?? null
         );
+
+        $status = 'active';
+        $period = [
+            "start" => $startDate
+        ];
+        $statusHistory = [
+            [
+                "status" => "active",
+                "period" => [
+                    "start" => $startDate
+                ]
+            ]
+        ];
+
+        // Kemkes Rule 10109/10110: Create (POST) EpisodeOfCare tidak boleh langsung status 'finished'.
+        // Status 'finished' & period.end hanya diisi saat update (PUT, ketika $existingId tersedia).
+        if (!empty($existingId) && !empty($row['TglPulang'])) {
+            $pDate = date('Y-m-d', strtotime($row['TglPulang']));
+            $pTime = !empty($row['JamPulang']) ? date('H:i:s', strtotime($row['JamPulang'])) : date('H:i:s');
+            $endDate = $this->service->sanitizeFhirDateTime($pDate, $pTime);
+
+            if (strtotime($endDate) < strtotime($startDate)) {
+                $endDate = $startDate;
+            }
+
+            $status = 'finished';
+            $period["end"] = $endDate;
+            $statusHistory = [
+                [
+                    "status" => "active",
+                    "period" => [
+                        "start" => $startDate,
+                        "end" => $endDate
+                    ]
+                ],
+                [
+                    "status" => "finished",
+                    "period" => [
+                        "start" => $endDate,
+                        "end" => $endDate
+                    ]
+                ]
+            ];
+        }
 
         $payload = [
             "resourceType" => "EpisodeOfCare",
@@ -29,15 +73,8 @@ class EpisodeOfCare extends EpisodeOfCareBase
                     "value" => $episodeId
                 ]
             ],
-            "status" => 'active',
-            "statusHistory" => [
-                [
-                    "status" => "active",
-                    "period" => [
-                        "start" => $startDate
-                    ]
-                ]
-            ],
+            "status" => $status,
+            "statusHistory" => $statusHistory,
             "type" => [
                 [
                     "coding" => [
@@ -56,14 +93,19 @@ class EpisodeOfCare extends EpisodeOfCareBase
             "managingOrganization" => [
                 "reference" => "Organization/" . $orgId
             ],
-            "period" => [
-                "start" => $startDate
-            ],
-            "careManager" => [
-                "reference" => "Practitioner/" . ($row['KdDocSatuSehat'] ?? ''),
-                "display" => $row['NmDoc'] ?? ''
-            ]
+            "period" => $period
         ];
+
+        if (!empty($existingId)) {
+            $payload["id"] = $existingId;
+        }
+
+        if (!empty($row['KdDocSatuSehat'])) {
+            $payload["careManager"] = [
+                "reference" => "Practitioner/" . $row['KdDocSatuSehat'],
+                "display" => $row['NmDoc'] ?? ''
+            ];
+        }
 
         if (!empty($keluhanUtamaId)) {
             $conditionRef = $keluhanUtamaId;

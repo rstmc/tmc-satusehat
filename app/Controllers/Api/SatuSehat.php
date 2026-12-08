@@ -441,7 +441,109 @@ class SatuSehat extends BaseController
             $encounterResource['diagnosis'] = $diagnosis;
         }
 
+        if ($status === 'finished') {
+            $dischargeDisposition = $this->mapDischargeDisposition(
+                $row['KdCKeluar'] ?? null,
+                $row['KdKkeluar'] ?? null
+            );
+            if ($dischargeDisposition !== null) {
+                $encounterResource['hospitalization'] = [
+                    'dischargeDisposition' => $dischargeDisposition,
+                ];
+            }
+        }
+
         return $encounterResource;
+    }
+
+    /**
+     * Mapping hardcoded Cara Pulang (FPulang.KdCKeluar & FPulang.KdKkeluar)
+     * ke FHIR CodeSystem http://terminology.hl7.org/CodeSystem/discharge-disposition.
+     */
+    private function mapDischargeDisposition(?string $kdCKeluar, ?string $kdKkeluar): ?array
+    {
+        $ck = trim((string) $kdCKeluar);
+        $kk = trim((string) $kdKkeluar);
+
+        if ($ck === '-=') $ck = '';
+        if ($kk === '-=') $kk = '';
+
+        // Normalisasi kode 1 digit (misal '1' -> '01')
+        if ($ck !== '' && ctype_digit($ck) && strlen($ck) === 1) {
+            $ck = str_pad($ck, 2, '0', STR_PAD_LEFT);
+        }
+        if ($kk !== '' && ctype_digit($kk) && strlen($kk) === 1) {
+            $kk = str_pad($kk, 2, '0', STR_PAD_LEFT);
+        }
+
+        $code = null;
+        $display = null;
+        $text = null;
+
+        switch ($ck) {
+            case '01': // Diizinkan Pulang (Sembuh / Persetujuan Dokter)
+                $code = 'home';
+                $display = 'Home';
+                $text = 'Sembuh / Persetujuan Dokter';
+                break;
+            case '02': // Dirujuk ke RS yang lebih Tinggi
+            case '03': // Dirujuk ke RS yang Lebih Rendah
+            case '04': // Dirujuk ke Puskesmas
+            case '05': // Dirujuk ke Panti
+            case '06': // Pindah ke RS lain
+                $code = 'other-hcf';
+                $display = 'Other healthcare facility';
+                $text = 'Rujuk';
+                break;
+            case '07': // Pulang Paksa (APS)
+            case '08': // Lari
+                $code = 'aadvice';
+                $display = 'Left against advice';
+                $text = ($ck === '08') ? 'Lari / APS' : 'Atas Permintaan Sendiri (APS)';
+                break;
+            case '10': // Meninggal Dunia
+                $code = 'exp';
+                $display = 'Expired';
+                $text = match ($kk) {
+                    '05' => 'Meninggal < 48 jam',
+                    '06' => 'Meninggal > 48 jam',
+                    default => 'Meninggal Dunia',
+                };
+                break;
+            case '09': // Lain-lain
+                $code = 'oth';
+                $display = 'Other';
+                $text = 'Lain-lain';
+                break;
+        }
+
+        // Fallback jika KdCKeluar kosong tapi KdKkeluar terisi
+        if ($code === null && $kk !== '') {
+            if ($kk === '05' || $kk === '06') {
+                $code = 'exp';
+                $display = 'Expired';
+                $text = ($kk === '05') ? 'Meninggal < 48 jam' : 'Meninggal > 48 jam';
+            } elseif ($kk === '01' || $kk === '02') {
+                $code = 'home';
+                $display = 'Home';
+                $text = ($kk === '01') ? 'Sembuh' : 'Membaik';
+            }
+        }
+
+        if ($code === null) {
+            return null;
+        }
+
+        return [
+            'coding' => [
+                [
+                    'system' => 'http://terminology.hl7.org/CodeSystem/discharge-disposition',
+                    'code' => $code,
+                    'display' => $display,
+                ],
+            ],
+            'text' => $text,
+        ];
     }
 
     /**
@@ -808,7 +910,8 @@ class SatuSehat extends BaseController
         if (method_exists($procedureController, 'buildPayload'))
             $addEntry($procedureController->buildPayload($row, $encounterId), ['type' => 'Procedure', 'subtype' => 'procedure']);
 
-        // 8. EpisodeOfCare
+        // 8. EpisodeOfCare (Non-aktif sementara: filter KdPoli lama)
+        /*
         if ($row['KdPoli'] == '45' || $row['KdPoli'] == '44' || $row['KdPoli'] == '31') {
             $hasActiveEoc = false;
             try {
@@ -829,6 +932,159 @@ class SatuSehat extends BaseController
                 $episodeOfCareController = new EpisodeOfCare($this->service);
                 if (method_exists($episodeOfCareController, 'buildPayload')) {
                     $addEntry($episodeOfCareController->buildPayload($row, $encounterId, null), ['type' => 'EpisodeOfCare', 'subtype' => 'episode_of_care']);
+                }
+            }
+        }
+        */
+
+        // 8b. EpisodeOfCare Rawat Inap (dari FPPRI, update period.end dari FPulang)
+        $isRanap = (strtoupper($row['KdTuju'] ?? '') === 'RI' || strtoupper($row['KdTuju'] ?? '') === '1');
+        if ($isRanap) {
+            $episodeOfCareController = new EpisodeOfCare($this->service);
+
+            // Cek apakah pasien (by Medrec) punya EpisodeOfCare rawat inap sebelumnya yang sudah ada FPulang tapi belum di-finished
+            if (!empty($row['Medrec'])) {
+                try {
+                    $ranapModel = new Register();
+                    $pendingPrevEocs = $ranapModel->getPendingEpisodePulangByMedrec($row['Medrec'], $row['Regno']);
+                    foreach ($pendingPrevEocs as $prevRow) {
+                        $prevEocId = $prevRow['ExistingEocId'] ?? null;
+                        if ($prevEocId === 'ALREADY-ON-KEMKES' || (!empty($prevEocId) && !preg_match('/^[0-9a-fA-F-]{36}$/', $prevEocId))) {
+                            $prevIdentifier = 'http://sys-ids.kemkes.go.id/episode-of-care/' . $this->getOrgId() . '|' . $prevRow['Regno'];
+                            $resPrev = $this->service->get('EpisodeOfCare', ['identifier' => $prevIdentifier]);
+                            $prevEocId = $resPrev['entry'][0]['resource']['id'] ?? null;
+                        }
+
+                        if (!empty($prevEocId) && method_exists($episodeOfCareController, 'buildPayload')) {
+                            $prevFinishedPayload = $episodeOfCareController->buildPayload($prevRow, null, null, $prevEocId);
+                            if ($prevFinishedPayload) {
+                                $putRes = $this->service->put('EpisodeOfCare', $prevEocId, $prevFinishedPayload);
+                                if (isset($putRes['id'])) {
+                                    $sentResourcesModel->insert([
+                                        'Regno'           => $prevRow['Regno'],
+                                        'resourceType'    => 'EpisodeOfCare',
+                                        'resourceSubType' => 'episode_of_care_finished',
+                                        'resourceID'      => $putRes['id'],
+                                    ]);
+                                }
+                            }
+                        }
+                    }
+                } catch (\Exception $e) {
+                    log_message('warning', 'Sync pending EpisodeOfCare by Medrec failed for ' . $row['Medrec'] . ': ' . $e->getMessage());
+                }
+            }
+
+            $existingEocId = $sentSubtypes['EpisodeOfCare:episode_of_care'] ?? null;
+            $isEocFinished = isset($sentSubtypes['EpisodeOfCare:episode_of_care_finished']);
+            $eocIdentifier = 'http://sys-ids.kemkes.go.id/episode-of-care/' . $this->getOrgId() . '|' . $row['Regno'];
+
+            if ($existingEocId && !$isEocFinished) {
+                // Sudah pernah dikirim sebagai active; jika sudah ada TglPulang (FPulang), kirim PUT untuk update period.end & status finished
+                if (!empty($row['TglPulang'])) {
+                    if ($existingEocId === 'ALREADY-ON-KEMKES' || !preg_match('/^[0-9a-fA-F-]{36}$/', $existingEocId)) {
+                        try {
+                            $resEoc = $this->service->get('EpisodeOfCare', ['identifier' => $eocIdentifier]);
+                            $existingEocId = $resEoc['entry'][0]['resource']['id'] ?? null;
+                        } catch (\Exception $e) {
+                            $existingEocId = null;
+                        }
+                    }
+
+                    if ($existingEocId && method_exists($episodeOfCareController, 'buildPayload')) {
+                        $eocFinishedPayload = $episodeOfCareController->buildPayload($row, $encounterId, null, $existingEocId);
+                        if ($eocFinishedPayload) {
+                            $addEntry(
+                                $eocFinishedPayload,
+                                ['type' => 'EpisodeOfCare', 'subtype' => 'episode_of_care_finished'],
+                                'PUT',
+                                'EpisodeOfCare/' . $existingEocId
+                            );
+                        }
+                    }
+                }
+            } elseif (!$existingEocId && !$isEocFinished) {
+                // Belum tercatat di log lokal → cek dulu di server Kemkes berdasarkan identifier Regno
+                $kemkesEocId = null;
+                $kemkesEocStatus = null;
+                try {
+                    $resEoc = $this->service->get('EpisodeOfCare', ['identifier' => $eocIdentifier]);
+                    if (!empty($resEoc['entry'][0]['resource']['id'])) {
+                        $kemkesEocId = $resEoc['entry'][0]['resource']['id'];
+                        $kemkesEocStatus = $resEoc['entry'][0]['resource']['status'] ?? null;
+                    }
+                } catch (\Exception $e) {
+                    // Abaikan jika gagal cek ke Kemkes
+                }
+
+                if ($kemkesEocId) {
+                    // Sudah ada di Kemkes: jika sudah pulang di FPulang dan status di Kemkes belum finished, update via PUT
+                    if (!empty($row['TglPulang']) && $kemkesEocStatus !== 'finished' && method_exists($episodeOfCareController, 'buildPayload')) {
+                        $eocFinishedPayload = $episodeOfCareController->buildPayload($row, $encounterId, null, $kemkesEocId);
+                        if ($eocFinishedPayload) {
+                            $addEntry(
+                                $eocFinishedPayload,
+                                ['type' => 'EpisodeOfCare', 'subtype' => 'episode_of_care_finished'],
+                                'PUT',
+                                'EpisodeOfCare/' . $kemkesEocId
+                            );
+                        }
+                    }
+                } else {
+                    // Cek apakah pasien masih punya EpisodeOfCare berstatus 'active' di server Kemkes
+                    // (Rule 10109/10110 melarang dua EpisodeOfCare 'active' dengan type yang sama untuk 1 pasien)
+                    $stillHasActiveOnKemkes = false;
+                    try {
+                        $resActiveEoc = $this->service->get('EpisodeOfCare', [
+                            'patient' => $row['IHSSatuSehat'],
+                            'status'  => 'active'
+                        ]);
+                        if (!empty($resActiveEoc['entry']) && is_array($resActiveEoc['entry'])) {
+                            $ranapCheckModel = new Register();
+                            foreach ($resActiveEoc['entry'] as $actEntry) {
+                                $actRes = $actEntry['resource'] ?? [];
+                                $actId = $actRes['id'] ?? null;
+                                $actRegno = $actRes['identifier'][0]['value'] ?? null;
+
+                                if ($actId && $actRegno && $actRegno !== $row['Regno']) {
+                                    // Cek apakah Regno lama di SIMRS sudah punya TglPulang (FPulang)
+                                    $oldData = $ranapCheckModel->getEncounterDataByRegno($actRegno);
+                                    $oldRow = $oldData[0] ?? null;
+                                    if ($oldRow && !empty($oldRow['TglPulang']) && method_exists($episodeOfCareController, 'buildPayload')) {
+                                        $oldFinishedPayload = $episodeOfCareController->buildPayload($oldRow, null, null, $actId);
+                                        if ($oldFinishedPayload) {
+                                            $putOldRes = $this->service->put('EpisodeOfCare', $actId, $oldFinishedPayload);
+                                            if (isset($putOldRes['id'])) {
+                                                $sentResourcesModel->insert([
+                                                    'Regno'           => $actRegno,
+                                                    'resourceType'    => 'EpisodeOfCare',
+                                                    'resourceSubType' => 'episode_of_care_finished',
+                                                    'resourceID'      => $putOldRes['id'],
+                                                ]);
+                                                continue; // Berhasil ditutup, lanjut cek entry berikutnya
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // Jika tidak bisa ditutup (belum ada FPulang / bukan dari Regno SIMRS), tandai masih ada yang aktif
+                                $stillHasActiveOnKemkes = true;
+                            }
+                        }
+                    } catch (\Exception $e) {
+                        log_message('warning', 'Check active EpisodeOfCare on Kemkes failed for ' . $row['Regno'] . ': ' . $e->getMessage());
+                    }
+
+                    // Belum ada di Kemkes & tidak ada EpisodeOfCare aktif yang bentrok → POST baru dengan status 'active'
+                    // Jika sudah ada TglPulang, update ke 'finished' dilakukan otomatis via PUT setelah bundle berhasil.
+                    if (!$stillHasActiveOnKemkes && method_exists($episodeOfCareController, 'buildPayload')) {
+                        $eocPayload = $episodeOfCareController->buildPayload($row, $encounterId, null);
+                        if ($eocPayload) {
+                            $addEntry($eocPayload, ['type' => 'EpisodeOfCare', 'subtype' => 'episode_of_care']);
+                        }
+                    } elseif ($stillHasActiveOnKemkes) {
+                        log_message('warning', 'Skipped POST EpisodeOfCare for Regno ' . $row['Regno'] . ': patient still has active EpisodeOfCare on Kemkes.');
+                    }
                 }
             }
         }
@@ -1526,6 +1782,34 @@ class SatuSehat extends BaseController
 
             if (!empty($logsToInsert)) {
                 $logModel->insertBatch($logsToInsert);
+            }
+
+            // Jika EpisodeOfCare baru saja dibuat (POST active) dalam bundle ini dan pasien sudah punya TglPulang,
+            // langsung kirim PUT untuk update status ke 'finished' & isi period.end
+            if (!empty($row['TglPulang'])) {
+                foreach ($logsToInsert as $loggedItem) {
+                    if (($loggedItem['resourceType'] ?? '') === 'EpisodeOfCare' && ($loggedItem['resourceSubType'] ?? '') === 'episode_of_care' && !empty($loggedItem['resourceID'])) {
+                        try {
+                            $newEocId = $loggedItem['resourceID'];
+                            $eocCtrl = new EpisodeOfCare($this->service);
+                            $eocFinishedPayload = $eocCtrl->buildPayload($row, $encounterId, null, $newEocId);
+                            if ($eocFinishedPayload) {
+                                $putEocRes = $this->service->put('EpisodeOfCare', $newEocId, $eocFinishedPayload);
+                                if (isset($putEocRes['id'])) {
+                                    $logModel->insert([
+                                        'Regno'           => $row['Regno'],
+                                        'resourceType'    => 'EpisodeOfCare',
+                                        'resourceSubType' => 'episode_of_care_finished',
+                                        'resourceID'      => $putEocRes['id'],
+                                    ]);
+                                }
+                            }
+                        } catch (\Exception $e) {
+                            log_message('warning', 'Auto-finish EpisodeOfCare after bundle failed for Regno ' . $row['Regno'] . ': ' . $e->getMessage());
+                        }
+                        break;
+                    }
+                }
             }
 
             return [
